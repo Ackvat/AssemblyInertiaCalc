@@ -1,0 +1,185 @@
+import FreeCAD as App
+import FreeCADGui as Gui
+
+
+def find_object_deep(parent, target_name, visited=None):
+    """Sonsuz döngü korumalı, hiyerarşi içinde derinlemesine nesne arama fonksiyonu."""
+    if visited is None:
+        visited = set()
+
+    if parent in visited:
+        return None
+    visited.add(parent)
+
+    if parent.Name == target_name or parent.Label == target_name:
+        return parent
+
+    if hasattr(parent, "OutList"):
+        for child in parent.OutList:
+            result = find_object_deep(child, target_name, visited)
+            if result:
+                return result
+
+    if hasattr(parent, "Group"):
+        for child in parent.Group:
+            result = find_object_deep(child, target_name, visited)
+            if result:
+                return result
+    return None
+
+
+def Calculate_Assembly_Properties():
+    document = App.ActiveDocument
+    if not document:
+        App.Console.PrintError("Aktif döküman bulunamadı.\n")
+        return
+
+    # --- KONFİGÜRASYON ---
+    ASSEMBLY_NAME = "Assembly"
+    TARGET_VARSET_NAME = "AssemblyProperties"
+    CHILD_VARSET_NAME = "BodyProperties"
+    # ---------------------
+
+    assembly = document.getObject(ASSEMBLY_NAME)
+    if not assembly:
+        App.Console.PrintError(f"'{ASSEMBLY_NAME}' isimli montaj grubu bulunamadı.\n")
+        return
+
+    # Hedef VarSet'i bul
+    target_varset = find_object_deep(assembly, TARGET_VARSET_NAME)
+
+    if not target_varset:
+        App.Console.PrintError(
+            f"'{TARGET_VARSET_NAME}' VarSet nesnesi '{ASSEMBLY_NAME}' içinde bulunamadı.\n"
+        )
+        return
+
+    total_mass = 0.0
+    weighted_com = App.Vector(0.0, 0.0, 0.0)
+    child_data = []
+
+    App.Console.PrintMessage("Montaj bileşenleri işleniyor...\n")
+
+    for object in assembly.OutList:
+        if not hasattr(object, "Shape") or object.Shape.isNull():
+            continue
+
+        # Parçanın altındaki VarSet'i ara
+        child_varset = find_object_deep(object, CHILD_VARSET_NAME)
+
+        if not child_varset:
+            App.Console.PrintWarning(
+                f"Nesne içinde Properties VarSet bulunamadı: '{object.Label}' ({object.Name})\n"
+            )
+            continue
+
+        if not hasattr(child_varset, "Mass"):
+            App.Console.PrintWarning(
+                f"Bulunan VarSet içinde 'Mass' özelliği eksik: '{object.Label}' ({object.Name})\n"
+            )
+            continue
+
+        # Kütleyi okurken birim motorunu kullanıyoruz. Parçada ne yazarsa yazsın 'kg' birimine çevirip float sayı alır.
+        try:
+            mass = child_varset.Mass.getValueAs("kg")
+        except AttributeError:
+            mass = child_varset.Mass.Value
+
+        if mass == 0.0:
+            App.Console.PrintWarning(
+                f"'{object.Label}' parçası kütlesi 0 kg olarak okundu!\n"
+            )
+
+        global_shape = object.Shape.copy()
+
+        # Global Konumlandırma Matrisi Elde Etme
+        if hasattr(object, "getGlobalPlacement"):
+            global_shape.Placement = object.getGlobalPlacement()
+        elif hasattr(object, "getGlobalTransform"):
+            global_shape.Placement = App.Placement(object.getGlobalTransform().Matrix)
+        elif hasattr(object, "ViewObject") and hasattr(
+            object.ViewObject, "getGlobalTransform"
+        ):
+            global_shape.Placement = App.Placement(
+                object.ViewObject.getGlobalTransform().Matrix
+            )
+        elif hasattr(object, "Placement"):
+            global_shape.Placement = object.Placement
+
+        com = global_shape.CenterOfMass
+
+        total_mass += mass
+        weighted_com += com * mass
+
+        child_data.append({"mass": mass, "com": com, "shape": global_shape})
+
+    if total_mass == 0.0:
+        App.Console.PrintError(
+            "Toplam kütle sıfır! Parçalardaki 'Mass' değerlerinin sıfırdan büyük olduğundan emin olun.\n"
+        )
+        return
+
+    assembly_com = weighted_com / total_mass
+
+    # Atalet Momentleri Hesaplamaları (Parallel Axis Theorem)
+    Ixx, Iyy, Izz = 0.0, 0.0, 0.0
+    Ixy, Ixz, Iyz = 0.0, 0.0, 0.0
+
+    for data in child_data:
+        m = data["mass"]
+        c = data["com"]
+        shp = data["shape"]
+
+        geom_inertia = shp.MatrixOfInertia
+        vol = shp.Volume
+        actual_density = (m / vol) if vol > 0 else 0.0
+
+        Ixx_body = geom_inertia.A11 * actual_density
+        Iyy_body = geom_inertia.A22 * actual_density
+        Izz_body = geom_inertia.A33 * actual_density
+        Ixy_body = geom_inertia.A12 * actual_density
+        Ixz_body = geom_inertia.A13 * actual_density
+        Iyz_body = geom_inertia.A23 * actual_density
+
+        r = c - assembly_com
+
+        Ixx += Ixx_body + m * (r.y**2 + r.z**2)
+        Iyy += Iyy_body + m * (r.x**2 + r.z**2)
+        Izz += Izz_body + m * (r.x**2 + r.y**2)
+        Ixy += Ixy_body - m * (r.x * r.y)
+        Ixz += Ixz_body - m * (r.x * r.z)
+        Iyz += Iyz_body - m * (r.y * r.z)
+
+    # Değişkenleri saf sayı (float) olacak şekilde haritalandırıyoruz
+    properties_to_write = {
+        "AssemblyMass_kg": float(total_mass),
+        "CoM_X_mm": float(assembly_com.x),
+        "CoM_Y_mm": float(assembly_com.y),
+        "CoM_Z_mm": float(assembly_com.z),
+        "Ixx_kg_mm2": float(Ixx),
+        "Iyy_kg_mm2": float(Iyy),
+        "Izz_kg_mm2": float(Izz),
+        "Ixy_kg_mm2": float(Ixy),
+        "Ixz_kg_mm2": float(Ixz),
+        "Iyz_kg_mm2": float(Iyz),
+    }
+
+    # Eski kilitli kalmış veya çakışan mülkleri tamamen temizle
+    for prop_name in properties_to_write.keys():
+        if hasattr(target_varset, prop_name):
+            target_varset.removeProperty(prop_name)
+
+    # Mülkleri saf "App::PropertyFloat" tipiyle sıfırdan oluşturup sadece sayıyı yazıyoruz
+    for prop_name, num_value in properties_to_write.items():
+        target_varset.addProperty(
+            "App::PropertyFloat", prop_name, "Assembly Calculations"
+        )
+        setattr(target_varset, prop_name, num_value)
+
+    document.recompute()
+    App.Console.PrintMessage(
+        "Montaj Kütle ve Atalet Özellikleri saf sayı (float) olarak güncellendi!\n"
+    )
+
+
+Calculate_Assembly_Properties()
